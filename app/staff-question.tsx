@@ -1,8 +1,8 @@
 const sharpSteps = [0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6];
 const flatSteps = [0, 1, 1, 2, 2, 3, 4, 4, 5, 5, 6, 6];
 
-export function StaffQuestion({ soundingMidi, flats }: { soundingMidi: number; flats: boolean }) {
-  const written = soundingMidi + 12;
+export function StaffQuestion({ writtenMidi, flats }: { writtenMidi: number; flats: boolean }) {
+  const written = writtenMidi;
   const pitchClass = written % 12;
   const octave = Math.floor(written / 12) - 1;
   // E4 sits on the bottom line of the treble staff. Each diatonic step is half a space.

@@ -7,7 +7,7 @@ import { displayNote, PracticeSettings, usePreferences } from "./practice-settin
 
 const noteNames = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 const bgmGainLevels = [0, 0.035, 0.07, 0.12, 0.19, 0.28, 0.50, 0.85];
-const strings = [
+const guitarStrings = [
   { label: "6E", root: 4, octave: 2 },
   { label: "5A", root: 9, octave: 2 },
   { label: "4D", root: 2, octave: 3 },
@@ -15,6 +15,19 @@ const strings = [
   { label: "2B", root: 11, octave: 3 },
   { label: "1E", root: 4, octave: 4 },
 ];
+const highG = [
+  { label: "4G", root: 7, octave: 4 },
+  { label: "3C", root: 0, octave: 4 },
+  { label: "2E", root: 4, octave: 4 },
+  { label: "1A", root: 9, octave: 4 },
+];
+const tunings = {
+  guitar: guitarStrings,
+  highG,
+  lowG: [{ ...highG[0], octave: 3 }, ...highG.slice(1)],
+};
+type Tuning = keyof typeof tunings;
+
 const practiceRanges = [
   { label: "開放弦（0F）〜7F", start: 0, end: 7 },
   { label: "3〜10F", start: 3, end: 10 },
@@ -28,14 +41,13 @@ const practiceRanges = [
 }));
 
 const positionMarkers = new Set([3, 5, 7, 9, 12, 15, 17, 19]);
-const stringButtonOrder = [5, 4, 3, 2, 1, 0];
+
 
 function getNoteName(root: number, fret: number) {
   return noteNames[(root + fret) % 12];
 }
 
-function soundingMidi(stringIndex: number, fret: number) {
-  const { octave, root } = strings[stringIndex];
+function soundingMidi({ octave, root }: typeof guitarStrings[number], fret: number) {
   return 12 * (octave + 1) + root + fret;
 }
 
@@ -44,7 +56,7 @@ function getFrequency(root: number, octave: number, fret: number) {
   return 440 * Math.pow(2, semitone / 12);
 }
 
-function randomQuestion(availableStrings: number[], frets: number[], naturals: boolean) {
+function randomQuestion(strings: typeof guitarStrings, availableStrings: number[], frets: number[], naturals: boolean) {
   const stringIndex = availableStrings[Math.floor(Math.random() * availableStrings.length)];
   const candidates = naturals ? frets.filter(fret => getNoteName(strings[stringIndex].root, fret).length === 1) : frets;
   const fret = candidates[Math.floor(Math.random() * candidates.length)];
@@ -56,8 +68,25 @@ function getBgmGainForLevel(level: number) {
 }
 
 export default function Home() {
-  const [selectedStrings, setSelectedStrings] = useState<number[]>([0, 1, 2, 3, 4, 5]);
-  const availableStringIndices = useMemo(() => (selectedStrings.length > 0 ? selectedStrings : [0, 1, 2, 3, 4, 5]), [selectedStrings]);
+  const [tuning, setTuning] = useState<Tuning>("guitar");
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem("gft-tuning");
+      if (saved === "highG" || saved === "lowG") setTuning(saved);
+    } catch {}
+  }, []);
+  function chooseTuning(next: Tuning) {
+    setTuning(next);
+    try { localStorage.setItem("gft-tuning", next); } catch {}
+  }
+  return <Practice key={tuning} tuning={tuning} chooseTuning={chooseTuning} />;
+}
+
+function Practice({ tuning, chooseTuning }: { tuning: Tuning; chooseTuning: (next: Tuning) => void }) {
+  const strings = tunings[tuning];
+  const [selectedStrings, setSelectedStrings] = useState(() => strings.map((_, index) => index));
+  const availableStringIndices = selectedStrings;
+  const stringButtonOrder = strings.map((_, index) => strings.length - index - 1);
   const [rangeIndex, setRangeIndex] = useState(0);
   const { frets } = practiceRanges[rangeIndex];
   const [question, setQuestion] = useState({ stringIndex: 0, fret: 0 });
@@ -72,6 +101,36 @@ export default function Home() {
   const [bgmOn, setBgmOn] = useState(false);
   const [prefs, setPrefs] = usePreferences();
   const formatNote = (name: string) => displayNote(noteNames.indexOf(name), prefs);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const stringBus = useRef<GainNode | null>(null);
+  const stringTail = useRef<number | undefined>(undefined);
+  const audibleBgm = useRef(false);
+  const ownsPlayback = useRef(false);
+
+  function syncPlaybackSession() {
+    try {
+      const session = (navigator as Navigator & { audioSession?: { type: string } }).audioSession;
+      if (!session) return;
+      if (audibleBgm.current || stringTail.current !== undefined) {
+        if (session.type === "auto") {
+          session.type = "playback";
+          ownsPlayback.current = true;
+        }
+      } else if (ownsPlayback.current) {
+        if (session.type === "playback") session.type = "auto";
+        ownsPlayback.current = false;
+      }
+    } catch {
+      // Audio playback still works normally when the browser rejects the hint.
+    }
+  }
+
+  function clearStringTail() {
+    window.clearTimeout(stringTail.current);
+    stringTail.current = undefined;
+    syncPlaybackSession();
+  }
+
   const audioRef = useRef<AudioContext | null>(null);
   const bgmRef = useRef<{ oscillators: OscillatorNode[]; gain: GainNode; intervalId?: number } | null>(null);
   const timerRef = useRef<number | null>(null);
@@ -80,7 +139,7 @@ export default function Home() {
   const targetName = useMemo(() => {
     const stringData = strings[question.stringIndex];
     return getNoteName(stringData.root, question.fret);
-  }, [question]);
+  }, [question, strings]);
 
   const questionToneClass = useMemo(() => {
     if (status === "correct") {
@@ -96,7 +155,7 @@ export default function Home() {
   }, [status]);
 
   useEffect(() => {
-    if (status !== "playing" || prefs.untimed) {
+    if (status !== "playing" || prefs.untimed || settingsOpen) {
       return;
     }
 
@@ -121,7 +180,7 @@ export default function Home() {
         clearTimeout(timerRef.current);
       }
     };
-  }, [status, timeLeft, question, targetName, prefs.untimed]);
+  }, [status, timeLeft, question, targetName, prefs.untimed, settingsOpen]);
 
   useEffect(() => {
     return () => {
@@ -132,10 +191,15 @@ export default function Home() {
         clearTimeout(nextTimeoutRef.current);
       }
       stopBgm();
+      clearStringTail();
+      const context = audioRef.current;
+      audioRef.current = null;
+      if (context && context.state !== "closed") void context.close().catch(() => {});
     };
   }, []);
 
   useEffect(() => {
+    if (settingsOpen) return;
     if (status === "correct" || status === "wrong" || status === "timeout") {
       if (nextTimeoutRef.current) {
         clearTimeout(nextTimeoutRef.current);
@@ -151,18 +215,50 @@ export default function Home() {
         clearTimeout(nextTimeoutRef.current);
       }
     };
-  }, [status]);
+  }, [status, settingsOpen]);
 
   const ensureAudioContext = () => {
+    if (audioRef.current?.state === "closed") {
+      stopBgm();
+      audioRef.current = null;
+    }
     if (!audioRef.current) {
       audioRef.current = new (window.AudioContext || (window as any).webkitAudioContext)();
     }
-    return audioRef.current;
+    const context = audioRef.current;
+    if (context.state !== "running") void context.resume().catch(() => {});
+    return context;
   };
 
+  function stringOutput(context: AudioContext) {
+    if (stringBus.current?.context !== context) {
+      const gain = context.createGain();
+      gain.gain.value = prefs.strings / 5;
+      gain.connect(context.destination);
+      stringBus.current = gain;
+    }
+    return stringBus.current;
+  }
+
+  useEffect(() => {
+    if (!prefs.strings) clearStringTail();
+    const bus = stringBus.current;
+    if (!bus || bus.context.state === "closed") return;
+    const now = bus.context.currentTime;
+    bus.gain.cancelScheduledValues(now);
+    bus.gain.setValueAtTime(bus.gain.value, now);
+    bus.gain.linearRampToValueAtTime(prefs.strings / 5, now + 0.025);
+  }, [prefs.strings]);
+
   const playTone = (root: number, octave: number, fret: number) => {
+    if (!prefs.strings && !(bgmOn && prefs.bgm)) return;
+    if (prefs.strings) {
+      window.clearTimeout(stringTail.current);
+      stringTail.current = window.setTimeout(clearStringTail, 1200);
+      syncPlaybackSession();
+    }
     const context = ensureAudioContext();
-    if (context.state === "suspended") void context.resume();
+    if (bgmOn && !bgmRef.current) startBgm(context);
     if (!prefs.strings) return;
     const frequency = getFrequency(root, octave, fret);
     const now = context.currentTime;
@@ -173,11 +269,11 @@ export default function Home() {
       const duration = 1.15 / (1 + index * 0.58);
       partial.frequency.value = frequency * (index + 1);
       envelope.gain.setValueAtTime(0, now);
-      envelope.gain.linearRampToValueAtTime(0.24 * prefs.strings / 5 * weight, now + 0.004);
+      envelope.gain.linearRampToValueAtTime(0.24 * weight, now + 0.004);
       envelope.gain.exponentialRampToValueAtTime(0.0001, now + duration);
       envelope.gain.linearRampToValueAtTime(0, now + duration + 0.015);
       partial.connect(envelope);
-      envelope.connect(context.destination);
+      envelope.connect(stringOutput(context));
       partial.start(now);
       partial.stop(now + duration + 0.016);
       partial.onended = () => { partial.disconnect(); envelope.disconnect(); };
@@ -200,11 +296,11 @@ export default function Home() {
       toneFilter.frequency.setValueAtTime(4200, now);
       toneFilter.Q.value = 1;
       gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(0.023 * prefs.strings / 5, now + 0.015);
+      gain.gain.linearRampToValueAtTime(0.023, now + 0.015);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
       osc.connect(toneFilter);
       toneFilter.connect(gain);
-      gain.connect(context.destination);
+      gain.connect(stringOutput(context));
       osc.start(now);
       osc.stop(now + 0.12);
     } else {
@@ -221,12 +317,12 @@ export default function Home() {
       lowpass.frequency.setValueAtTime(3000, now);
       lowpass.Q.value = 1;
       gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(0.014 * prefs.strings / 5, now + 0.01);
+      gain.gain.linearRampToValueAtTime(0.014, now + 0.01);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.15);
       osc.connect(notchFilter);
       notchFilter.connect(lowpass);
       lowpass.connect(gain);
-      gain.connect(context.destination);
+      gain.connect(stringOutput(context));
       osc.start(now);
       osc.stop(now + 0.15);
     }
@@ -241,11 +337,10 @@ export default function Home() {
     };
   };
 
-  const startBgm = () => {
-    const context = ensureAudioContext();
-    if (context.state !== "running") {
-      void context.resume().catch(() => {});
-    }
+  const startBgm = (existingContext?: AudioContext) => {
+    audibleBgm.current = prefs.bgm > 0;
+    syncPlaybackSession();
+    const context = existingContext ?? ensureAudioContext();
     if (bgmRef.current) {
       return;
     }
@@ -345,11 +440,15 @@ export default function Home() {
     }, 300);
 
     const targetGain = getBgmGainForLevel(prefs.bgm);
+    audibleBgm.current = prefs.bgm > 0;
+    syncPlaybackSession();
     masterGain.gain.setTargetAtTime(targetGain, context.currentTime, 0.08);
     bgmRef.current = { oscillators: [], gain: masterGain, intervalId };
   };
 
   const stopBgm = () => {
+    audibleBgm.current = false;
+    syncPlaybackSession();
     if (!bgmRef.current) {
       return;
     }
@@ -374,6 +473,8 @@ export default function Home() {
   useEffect(() => {
     const gain = bgmRef.current?.gain;
     if (!gain) return;
+    audibleBgm.current = prefs.bgm > 0;
+    syncPlaybackSession();
     const now = gain.context.currentTime;
     gain.gain.cancelScheduledValues(now);
     gain.gain.setValueAtTime(gain.gain.value, now);
@@ -408,7 +509,7 @@ export default function Home() {
     setRound(1);
     setCorrectCount(0);
     setWrongCount(0);
-    setQuestion(randomQuestion(availableStringIndices, frets, prefs.naturals));
+    setQuestion(randomQuestion(strings, availableStringIndices, frets, prefs.naturals));
     setTimeLeft(5);
     setStatus("playing");
     setSelectedTap(null);
@@ -434,7 +535,7 @@ export default function Home() {
   };
 
   const advanceQuestion = () => {
-    setQuestion(randomQuestion(availableStringIndices, frets, prefs.naturals));
+    setQuestion(randomQuestion(strings, availableStringIndices, frets, prefs.naturals));
     setTimeLeft(5);
     setStatus("playing");
     setRound((value) => value + 1);
@@ -442,19 +543,33 @@ export default function Home() {
     setRevealTarget(null);
   };
 
-  const handleTap = (stringIndex: number, fret: number) => {
-    if (status !== "playing") {
-      return;
-    }
+  const canAudition = status === "idle" || status === "stopped";
+  const audition = canAudition ? selectedTap : null;
 
-    if (!frets.includes(fret)) return;
+  function changeRange(index: number) {
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    if (nextTimeoutRef.current !== null) window.clearTimeout(nextTimeoutRef.current);
+    setRangeIndex(index);
+    setQuestion(randomQuestion(strings, availableStringIndices, practiceRanges[index].frets, prefs.naturals));
+    setSelectedTap(null);
+    setRevealTarget(null);
+    if (!canAudition) {
+      setTimeLeft(5);
+      setStatus("playing");
+    }
+  }
+
+  const handleTap = (stringIndex: number, fret: number) => {
+    if ((!canAudition && status !== "playing") || !frets.includes(fret)) return;
     const stringData = strings[stringIndex];
     const tappedName = getNoteName(stringData.root, fret);
     setSelectedTap({ stringIndex, fret, name: tappedName });
     playTone(stringData.root, stringData.octave, fret);
 
+    if (canAudition) return;
+
     const matches = prefs.staff
-      ? soundingMidi(stringIndex, fret) === soundingMidi(question.stringIndex, question.fret)
+      ? soundingMidi(strings[stringIndex], fret) === soundingMidi(strings[question.stringIndex], question.fret)
       : tappedName === targetName;
     if (matches) {
       setScore((value) => value + 1);
@@ -471,24 +586,27 @@ export default function Home() {
 
   return (
     <div className="page-shell overflow-x-hidden">
-      <main className="content">
+      <main className="content" data-instrument={tuning === "guitar" ? "guitar" : "ukulele"}>
         <section className="status-row">
-          <label className="range-picker">
-            <span>{status === "idle" || status === "stopped" ? "練習区画" : "停止後に変更"}</span>
-            <select value={rangeIndex} disabled={status !== "idle" && status !== "stopped"}
-              onChange={(event) => {
-                const index = Number(event.target.value);
-                setRangeIndex(index);
-                setQuestion(randomQuestion(availableStringIndices, practiceRanges[index].frets, prefs.naturals));
-              }}>
+          <div className="range-picker">
+            <select aria-label="楽器・調弦" value={tuning} onChange={e => chooseTuning(e.target.value as Tuning)}>
+              <option value="guitar">ギター</option>
+              <optgroup label="ウクレレ">
+                <option value="highG">ウクレレ High G</option>
+                <option value="lowG">ウクレレ Low G</option>
+              </optgroup>
+            </select>
+            <span>練習区画</span>
+            <select aria-label="練習区画" value={rangeIndex}
+              onChange={event => changeRange(Number(event.target.value))}>
               {practiceRanges.map((range, index) => <option key={range.label} value={index}>{range.label}</option>)}
             </select>
-          </label>
+          </div>
           <div className={`status-item question ${questionToneClass}`}>
-            <span>問題</span>
+            <span>{audition ? "試し弾き" : "問題"}</span>
             {prefs.staff
-              ? <StaffQuestion soundingMidi={soundingMidi(question.stringIndex, question.fret)} flats={prefs.flats} />
-              : <strong>{formatNote(targetName)}</strong>}
+              ? <StaffQuestion writtenMidi={soundingMidi(strings[(audition ?? question).stringIndex], (audition ?? question).fret) + (tuning === "guitar" ? 12 : 0)} flats={prefs.flats} />
+              : <strong>{formatNote(audition?.name ?? targetName)}</strong>}
           </div>
           <div className="status-item">
             <span>残り時間</span>
@@ -513,7 +631,7 @@ export default function Home() {
                 className={`string-toggle ${selectedStrings.includes(index) ? "active" : ""}`}
                 onClick={() => toggleStringSelection(index)}
               >
-                {6 - index}
+                {strings.length - index}
               </button>
             ))}
           </div>
@@ -534,7 +652,7 @@ export default function Home() {
               <strong>{((correctCount + wrongCount) === 0 ? 0 : ((correctCount / (correctCount + wrongCount)) * 100)).toFixed(1)}%</strong>
             </div>
             <PracticeSettings prefs={prefs} change={setPrefs}
-              locked={status !== "idle" && status !== "stopped"}
+              onOpenChange={setSettingsOpen}
               audition={() => playTone(strings[0].root, strings[0].octave, 0)} />
           </div>
           <div className="feedback-bar">
@@ -546,7 +664,7 @@ export default function Home() {
         </section>
 
         <section className="fretboard-card">
-          <div className="fretboard-shell" style={{ "--fret-count": frets.length } as React.CSSProperties}>
+          <div className="fretboard-shell" style={{ "--string-count": strings.length, "--fret-count": frets.length } as React.CSSProperties}>
             <div className="fret-labels">
               <div className="string-label" />
               {frets.map((fret) => (
@@ -562,7 +680,7 @@ export default function Home() {
                 {frets.filter(fret => positionMarkers.has(fret)).map(fret => (
                   <div key={fret} className="inlay-column" data-fret={fret}
                     style={{ gridColumn: fret - frets[0] + 1 }}>
-                    {fret === 12 ? <><i className="upper" /><i className="lower" /></> : <i />}
+                    {fret === 12 ? <><i className="upper">{fret}</i><i className="lower" /></> : <i>{fret}</i>}
                   </div>
                 ))}
               </div>
@@ -1431,7 +1549,7 @@ export default function Home() {
 
           .string-row { min-height: 0; grid-template-rows: minmax(0, 1fr); }
           .fretboard {
-            grid-template-rows: repeat(6, minmax(0, 1fr));
+            grid-template-rows: repeat(var(--string-count), minmax(0, 1fr));
             gap: 0;
           }
 
@@ -1479,13 +1597,19 @@ export default function Home() {
           pointer-events: none;
           z-index: -1;
         }
-        .inlay-column { position: relative; }
+        .inlay-column { position: relative; container-type: size; }
         .inlay-column i {
           position: absolute;
           top: 50%;
           left: 50%;
           transform: translate(-50%, -50%);
-          width: clamp(11px, 2vw, 18px);
+          --diameter: min(19px, 82cqw, calc(56cqh / var(--string-count)));
+          width: var(--diameter);
+          display: grid;
+          place-items: center;
+          font: 700 calc(var(--diameter) * .59) / 1 Arial, sans-serif;
+          color: #432f1e;
+          font-variant-numeric: tabular-nums;
           aspect-ratio: 1;
           border-radius: 50%;
           background: linear-gradient(135deg, #fff8db, #dfd2ac);
@@ -1493,6 +1617,8 @@ export default function Home() {
         }
         .inlay-column .upper { top: 33.3333%; }
         .inlay-column .lower { top: 66.6667%; }
+        [data-instrument="ukulele"] .inlay-column .upper { top: 25%; }
+        [data-instrument="ukulele"] .inlay-column .lower { top: 75%; }
 
         .status-item.question {
           grid-column: 2;
@@ -1538,7 +1664,7 @@ export default function Home() {
           .fret-point:not(.revealed) {
             opacity: 1;
             width: min(64%, 25px);
-            height: min(64%, 19px);
+            height: min(40%, 19px);
             border: 1px solid rgba(255, 236, 204, .34);
             border-radius: 5px;
             background: transparent;
@@ -1598,6 +1724,9 @@ export default function Home() {
               align-content: start;
               grid-template-rows: auto minmax(228px, .85fr) auto auto auto;
             }
+            .content[data-instrument="ukulele"] {
+              grid-template-rows: auto minmax(192px, .60fr) auto auto auto;
+            }
             .status-item.question { --prompt-height: clamp(110px, 23dvh, 178px); }
             .status-item.question strong {
               display: grid; place-items: center; height: var(--prompt-height);
@@ -1627,7 +1756,7 @@ export default function Home() {
           }
           .fret-labels { min-height: 0; padding: 2px 0; margin: 0; }
           .fret-title, .string-label { font-size: .7rem; }
-          .fretboard { grid-template-rows: repeat(6, minmax(0, 1fr)); gap: 0; }
+          .fretboard { grid-template-rows: repeat(var(--string-count), minmax(0, 1fr)); gap: 0; }
           .fret-cell { height: 100%; min-height: 0; }
           .fret-point.revealed { min-width: 0; width: 100%; max-width: 36px; }
         }

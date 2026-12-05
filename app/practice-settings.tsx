@@ -42,16 +42,17 @@ export function displayNote(pitch: number, prefs: Preferences) {
   return spellings[Number(prefs.solfege) * 2 + Number(prefs.flats)][pitch];
 }
 
-export function PracticeSettings({ prefs, change, locked, audition }: {
-  prefs: Preferences; change: (next: Preferences) => void; locked: boolean; audition: () => void;
+export function PracticeSettings({ prefs, change, onOpenChange, audition }: {
+  prefs: Preferences; change: (next: Preferences) => void; onOpenChange: (open: boolean) => void; audition: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   return <>
-    <button className="settings-trigger" disabled={locked} onClick={() => dialog.current?.showModal()}>音・表記設定</button>
-    <dialog ref={dialog} aria-label="音・表記設定">
+    <button className="settings-trigger" onClick={() => { dialog.current?.showModal(); onOpenChange(true); }}>音・表記設定</button>
+    <dialog ref={dialog} onClose={() => onOpenChange(false)} aria-label="音・表記設定">
       <form method="dialog">
         <h2>音・表記設定</h2>
         <label>出題<select value={Number(prefs.staff)} onChange={e => change({ ...prefs, staff: e.target.value === "1" })}><option value="0">音名</option><option value="1">五線譜</option></select></label>
+        <small>{prefs.staff ? "五線譜はオクターブまで一致で正解" : "音名は同じ音名なら正解"}</small>
         <label>音名<select value={Number(prefs.solfege)} onChange={e => change({ ...prefs, solfege: e.target.value === "1" })}><option value="0">英語</option><option value="1">ドレミ（固定ド）</option></select></label>
         <label>変化音<select value={Number(prefs.flats)} onChange={e => change({ ...prefs, flats: e.target.value === "1" })}><option value="0">♯ シャープ</option><option value="1">♭ フラット</option></select></label>
         {(["bgm", "strings"] as const).map(key => <label key={key}>
