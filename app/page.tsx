@@ -2,8 +2,11 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { StaffQuestion } from "./staff-question";
+import { displayNote, PracticeSettings, usePreferences } from "./practice-settings";
+
 const noteNames = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
-const bgmGainLevels = [0.04, 0.12, 0.32, 0.52, 0.78];
+const bgmGainLevels = [0, 0.035, 0.07, 0.12, 0.19, 0.28, 0.50, 0.85];
 const strings = [
   { label: "6E", root: 4, octave: 2 },
   { label: "5A", root: 9, octave: 2 },
@@ -12,32 +15,52 @@ const strings = [
   { label: "2B", root: 11, octave: 3 },
   { label: "1E", root: 4, octave: 4 },
 ];
-const positionMarkers = new Set([3, 5, 7, 9, 12]);
+const practiceRanges = [
+  { label: "開放弦（0F）〜7F", start: 0, end: 7 },
+  { label: "3〜10F", start: 3, end: 10 },
+  { label: "5〜12F", start: 5, end: 12 },
+  { label: "9〜15F", start: 9, end: 15 },
+  { label: "13〜20F", start: 13, end: 20 },
+  { label: "全体（0〜12F）", start: 0, end: 12 },
+].map(({ label, start, end }) => ({
+  label,
+  frets: Array.from({ length: end - start + 1 }, (_, i) => start + i),
+}));
+
+const positionMarkers = new Set([3, 5, 7, 9, 12, 15, 17, 19]);
 const stringButtonOrder = [5, 4, 3, 2, 1, 0];
 
 function getNoteName(root: number, fret: number) {
   return noteNames[(root + fret) % 12];
 }
 
+function soundingMidi(stringIndex: number, fret: number) {
+  const { octave, root } = strings[stringIndex];
+  return 12 * (octave + 1) + root + fret;
+}
+
 function getFrequency(root: number, octave: number, fret: number) {
-  const semitone = root + fret + octave * 12 - 9; // A4 = 440Hz, A = 9
+  const semitone = root + fret + (octave - 4) * 12 - 9; // A4 = 440Hz, A = 9
   return 440 * Math.pow(2, semitone / 12);
 }
 
-function randomQuestion(availableStrings: number[]) {
+function randomQuestion(availableStrings: number[], frets: number[], naturals: boolean) {
   const stringIndex = availableStrings[Math.floor(Math.random() * availableStrings.length)];
-  const fret = Math.floor(Math.random() * 13);
+  const candidates = naturals ? frets.filter(fret => getNoteName(strings[stringIndex].root, fret).length === 1) : frets;
+  const fret = candidates[Math.floor(Math.random() * candidates.length)];
   return { stringIndex, fret };
 }
 
 function getBgmGainForLevel(level: number) {
-  return bgmGainLevels[Math.min(Math.max(level, 1), 5) - 1];
+  return bgmGainLevels[level];
 }
 
 export default function Home() {
   const [selectedStrings, setSelectedStrings] = useState<number[]>([0, 1, 2, 3, 4, 5]);
   const availableStringIndices = useMemo(() => (selectedStrings.length > 0 ? selectedStrings : [0, 1, 2, 3, 4, 5]), [selectedStrings]);
-  const [question, setQuestion] = useState(() => randomQuestion(availableStringIndices));
+  const [rangeIndex, setRangeIndex] = useState(0);
+  const { frets } = practiceRanges[rangeIndex];
+  const [question, setQuestion] = useState({ stringIndex: 0, fret: 0 });
   const [score, setScore] = useState(0);
   const [round, setRound] = useState(1);
   const [timeLeft, setTimeLeft] = useState(5);
@@ -47,7 +70,8 @@ export default function Home() {
   const [selectedTap, setSelectedTap] = useState<{ stringIndex: number; fret: number; name: string } | null>(null);
   const [revealTarget, setRevealTarget] = useState<{ stringIndex: number; fret: number; name: string } | null>(null);
   const [bgmOn, setBgmOn] = useState(false);
-  const [bgmVolumeLevel, setBgmVolumeLevel] = useState(3);
+  const [prefs, setPrefs] = usePreferences();
+  const formatNote = (name: string) => displayNote(noteNames.indexOf(name), prefs);
   const audioRef = useRef<AudioContext | null>(null);
   const bgmRef = useRef<{ oscillators: OscillatorNode[]; gain: GainNode; intervalId?: number } | null>(null);
   const timerRef = useRef<number | null>(null);
@@ -72,7 +96,7 @@ export default function Home() {
   }, [status]);
 
   useEffect(() => {
-    if (status !== "playing") {
+    if (status !== "playing" || prefs.untimed) {
       return;
     }
 
@@ -97,7 +121,7 @@ export default function Home() {
         clearTimeout(timerRef.current);
       }
     };
-  }, [status, timeLeft, question, targetName]);
+  }, [status, timeLeft, question, targetName, prefs.untimed]);
 
   useEffect(() => {
     return () => {
@@ -138,21 +162,31 @@ export default function Home() {
 
   const playTone = (root: number, octave: number, fret: number) => {
     const context = ensureAudioContext();
-    const oscillator = context.createOscillator();
-    const gain = context.createGain();
-    oscillator.type = "sine";
-    oscillator.frequency.value = getFrequency(root, octave, fret);
-    gain.gain.setValueAtTime(0, context.currentTime);
-    gain.gain.linearRampToValueAtTime(0.16, context.currentTime + 0.02);
-    gain.gain.linearRampToValueAtTime(0.001, context.currentTime + 0.38);
-    oscillator.connect(gain);
-    gain.connect(context.destination);
-    oscillator.start();
-    oscillator.stop(context.currentTime + 0.4);
+    if (context.state === "suspended") void context.resume();
+    if (!prefs.strings) return;
+    const frequency = getFrequency(root, octave, fret);
+    const now = context.currentTime;
+    // A short pick attack with upper partials that decay faster than the fundamental.
+    [1, 0.48, 0.24, 0.16, 0.08, 0.045].forEach((weight, index) => {
+      const partial = context.createOscillator();
+      const envelope = context.createGain();
+      const duration = 1.15 / (1 + index * 0.58);
+      partial.frequency.value = frequency * (index + 1);
+      envelope.gain.setValueAtTime(0, now);
+      envelope.gain.linearRampToValueAtTime(0.24 * prefs.strings / 5 * weight, now + 0.004);
+      envelope.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+      envelope.gain.linearRampToValueAtTime(0, now + duration + 0.015);
+      partial.connect(envelope);
+      envelope.connect(context.destination);
+      partial.start(now);
+      partial.stop(now + duration + 0.016);
+      partial.onended = () => { partial.disconnect(); envelope.disconnect(); };
+    });
   };
 
   const playEffect = (type: "correct" | "wrong") => {
     const context = ensureAudioContext();
+    if (!prefs.strings) return;
     const osc = context.createOscillator();
     const gain = context.createGain();
     const now = context.currentTime;
@@ -166,7 +200,7 @@ export default function Home() {
       toneFilter.frequency.setValueAtTime(4200, now);
       toneFilter.Q.value = 1;
       gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(0.06, now + 0.015);
+      gain.gain.linearRampToValueAtTime(0.023 * prefs.strings / 5, now + 0.015);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
       osc.connect(toneFilter);
       toneFilter.connect(gain);
@@ -187,7 +221,7 @@ export default function Home() {
       lowpass.frequency.setValueAtTime(3000, now);
       lowpass.Q.value = 1;
       gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(0.035, now + 0.01);
+      gain.gain.linearRampToValueAtTime(0.014 * prefs.strings / 5, now + 0.01);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.15);
       osc.connect(notchFilter);
       notchFilter.connect(lowpass);
@@ -209,12 +243,15 @@ export default function Home() {
 
   const startBgm = () => {
     const context = ensureAudioContext();
+    if (context.state !== "running") {
+      void context.resume().catch(() => {});
+    }
     if (bgmRef.current) {
       return;
     }
 
     const masterGain = context.createGain();
-    masterGain.gain.setValueAtTime(0.0001, context.currentTime);
+    masterGain.gain.setValueAtTime(0, context.currentTime);
     masterGain.connect(context.destination);
 
     const noiseBuffer = context.createBuffer(1, context.sampleRate * 0.1, context.sampleRate);
@@ -307,7 +344,7 @@ export default function Home() {
       step = (step + 1) % 4;
     }, 300);
 
-    const targetGain = getBgmGainForLevel(bgmVolumeLevel);
+    const targetGain = getBgmGainForLevel(prefs.bgm);
     masterGain.gain.setTargetAtTime(targetGain, context.currentTime, 0.08);
     bgmRef.current = { oscillators: [], gain: masterGain, intervalId };
   };
@@ -334,32 +371,24 @@ export default function Home() {
     bgmRef.current = null;
   };
 
-  const setBgmVolume = (level: number) => {
-    setBgmVolumeLevel(level);
-    if (bgmRef.current) {
-      const now = bgmRef.current.gain.context.currentTime;
-      const gainNode = bgmRef.current.gain.gain;
-      const targetGain = getBgmGainForLevel(level);
-      gainNode.cancelScheduledValues(now);
-      gainNode.setValueAtTime(gainNode.value, now);
-      gainNode.setTargetAtTime(targetGain, now, 0.08);
-    }
-  };
+  useEffect(() => {
+    const gain = bgmRef.current?.gain;
+    if (!gain) return;
+    const now = gain.context.currentTime;
+    gain.gain.cancelScheduledValues(now);
+    gain.gain.setValueAtTime(gain.gain.value, now);
+    gain.gain.linearRampToValueAtTime(getBgmGainForLevel(prefs.bgm), now + 0.025);
+  }, [prefs.bgm]);
 
-  const toggleBgm = async () => {
-    const context = ensureAudioContext();
-    if (context.state === "suspended") {
-      await context.resume();
-    }
-
-    if (bgmOn) {
+  const toggleBgm = () => {
+    const enabled = !bgmOn;
+    setPrefs(current => ({ ...current, bgmEnabled: enabled }));
+    if (enabled) {
+      startBgm();
+    } else {
       stopBgm();
-      setBgmOn(false);
-      return;
     }
-
-    startBgm();
-    setBgmOn(true);
+    setBgmOn(enabled);
   };
 
   const toggleStringSelection = (index: number) => {
@@ -379,12 +408,12 @@ export default function Home() {
     setRound(1);
     setCorrectCount(0);
     setWrongCount(0);
-    setQuestion(randomQuestion(availableStringIndices));
+    setQuestion(randomQuestion(availableStringIndices, frets, prefs.naturals));
     setTimeLeft(5);
     setStatus("playing");
     setSelectedTap(null);
     setRevealTarget(null);
-    if (!bgmOn) {
+    if (prefs.bgmEnabled) {
       startBgm();
       setBgmOn(true);
     }
@@ -405,7 +434,7 @@ export default function Home() {
   };
 
   const advanceQuestion = () => {
-    setQuestion(randomQuestion(availableStringIndices));
+    setQuestion(randomQuestion(availableStringIndices, frets, prefs.naturals));
     setTimeLeft(5);
     setStatus("playing");
     setRound((value) => value + 1);
@@ -418,12 +447,16 @@ export default function Home() {
       return;
     }
 
+    if (!frets.includes(fret)) return;
     const stringData = strings[stringIndex];
     const tappedName = getNoteName(stringData.root, fret);
     setSelectedTap({ stringIndex, fret, name: tappedName });
     playTone(stringData.root, stringData.octave, fret);
 
-    if (tappedName === targetName) {
+    const matches = prefs.staff
+      ? soundingMidi(stringIndex, fret) === soundingMidi(question.stringIndex, question.fret)
+      : tappedName === targetName;
+    if (matches) {
       setScore((value) => value + 1);
       setCorrectCount((value) => value + 1);
       playEffect("correct");
@@ -440,13 +473,26 @@ export default function Home() {
     <div className="page-shell overflow-x-hidden">
       <main className="content">
         <section className="status-row">
-          <div className={`status-item ${questionToneClass} ${status === "playing" ? "animate-pulse" : ""}`}>
+          <label className="range-picker">
+            <span>{status === "idle" || status === "stopped" ? "練習区画" : "停止後に変更"}</span>
+            <select value={rangeIndex} disabled={status !== "idle" && status !== "stopped"}
+              onChange={(event) => {
+                const index = Number(event.target.value);
+                setRangeIndex(index);
+                setQuestion(randomQuestion(availableStringIndices, practiceRanges[index].frets, prefs.naturals));
+              }}>
+              {practiceRanges.map((range, index) => <option key={range.label} value={index}>{range.label}</option>)}
+            </select>
+          </label>
+          <div className={`status-item question ${questionToneClass}`}>
             <span>問題</span>
-            <strong>{targetName}</strong>
+            {prefs.staff
+              ? <StaffQuestion soundingMidi={soundingMidi(question.stringIndex, question.fret)} flats={prefs.flats} />
+              : <strong>{formatNote(targetName)}</strong>}
           </div>
           <div className="status-item">
             <span>残り時間</span>
-            <strong>{timeLeft}s</strong>
+            <strong>{prefs.untimed ? "∞" : timeLeft + "s"}</strong>
           </div>
           <div className="status-item">
             <span>スコア</span>
@@ -476,7 +522,7 @@ export default function Home() {
               {status === "idle" || status === "stopped" ? "開始" : "再開"}
             </button>
             <button className="secondary-button" onClick={toggleBgm} type="button">
-              {bgmOn ? "BGM OFF" : "BGM ON"}
+              {bgmOn ? "BGMを切る" : "BGMを鳴らす"}
             </button>
             <button className="secondary-button" onClick={handleStop} type="button" disabled={status === "idle" || status === "stopped"}>
               停止
@@ -487,19 +533,9 @@ export default function Home() {
               <span>正解率</span>
               <strong>{((correctCount + wrongCount) === 0 ? 0 : ((correctCount / (correctCount + wrongCount)) * 100)).toFixed(1)}%</strong>
             </div>
-            <span className="volume-label">音量</span>
-            <div className="volume-buttons">
-              {[1, 2, 3, 4, 5].map((level) => (
-                <button
-                  key={level}
-                  type="button"
-                  className={`volume-step ${level === bgmVolumeLevel ? "active" : ""}`}
-                  onClick={() => setBgmVolume(level)}
-                >
-                  {level}
-                </button>
-              ))}
-            </div>
+            <PracticeSettings prefs={prefs} change={setPrefs}
+              locked={status !== "idle" && status !== "stopped"}
+              audition={() => playTone(strings[0].root, strings[0].octave, 0)} />
           </div>
           <div className="feedback-bar">
             {status === "correct" && <span className="correct">正解</span>}
@@ -510,31 +546,33 @@ export default function Home() {
         </section>
 
         <section className="fretboard-card">
-          <div className="fretboard-shell">
+          <div className="fretboard-shell" style={{ "--fret-count": frets.length } as React.CSSProperties}>
             <div className="fret-labels">
               <div className="string-label" />
-              {Array.from({ length: 13 }, (_, fret) => (
+              {frets.map((fret) => (
                 <div key={`fret-label-${fret}`} className="fret-number">
                   <span className="fret-title">
                     {fret === 0 ? "0 (Open)" : fret}
                   </span>
-                  {positionMarkers.has(fret) ? (
-                    <span className={`position-mark ${fret === 12 ? "double" : ""}`}>
-                      <span />
-                      {fret === 12 ? <span /> : null}
-                    </span>
-                  ) : null}
                 </div>
               ))}
             </div>
             <div className="fretboard">
+              <div className="inlays" aria-hidden="true">
+                {frets.filter(fret => positionMarkers.has(fret)).map(fret => (
+                  <div key={fret} className="inlay-column" data-fret={fret}
+                    style={{ gridColumn: fret - frets[0] + 1 }}>
+                    {fret === 12 ? <><i className="upper" /><i className="lower" /></> : <i />}
+                  </div>
+                ))}
+              </div>
               {strings
                 .map((data, index) => ({ data, originalIndex: index }))
                 .reverse()
                 .map(({ data: stringData, originalIndex }) => (
-                  <div key={stringData.label} className="string-row">
+                  <div key={stringData.label} className="string-row" style={{ "--gauge": (3.4 - originalIndex * 0.48) + "px" } as React.CSSProperties}>
                     <div className="string-label">{stringData.label}</div>
-                    {Array.from({ length: 13 }, (_, fret) => {
+                    {frets.map((fret) => {
                       const name = getNoteName(stringData.root, fret);
                       const isSelected = selectedTap?.stringIndex === originalIndex && selectedTap?.fret === fret;
                       const isRevealTarget = revealTarget?.stringIndex === originalIndex && revealTarget?.fret === fret;
@@ -552,30 +590,24 @@ export default function Home() {
                       return (
                         <button
                           key={`${originalIndex}-${fret}`}
+                          aria-label={`${stringData.label} ${fret === 0 ? "開放弦" : fret + "F"}`}
                           className={`fret-cell ${fret === 0 ? "nut-cell" : ""}`}
                           onClick={() => handleTap(originalIndex, fret)}
                           type="button"
                         >
                           <span className={pointClass}>
-                            {showNote ? <span className="note-label">{name}</span> : null}
+                            {showNote ? <span className="note-label">{formatNote(name)}</span> : null}
                           </span>
                         </button>
                       );
                     })}
                   </div>
                 ))}
-              <div className="nut-line" aria-hidden="true" />
+              {frets[0] === 0 && <div className="nut-line" aria-hidden="true" />}
             </div>
           </div>
         </section>
       </main>
-
-      <div className="portrait-warning">
-        <div>
-          <p>縦向き表示ではご利用いただけません。</p>
-          <p>横向きに回転してお楽しみください。</p>
-        </div>
-      </div>
 
       <style jsx>{`
         .page-shell {
@@ -657,8 +689,8 @@ export default function Home() {
           position: absolute;
           top: 0;
           bottom: 0;
-          /* place between open (0) and first fret (1): label width + 1/13 of remaining fret area */
-          left: calc(var(--label-width) + (100% - var(--label-width)) / 13);
+          /* Place the nut after the open-string column. */
+          left: calc(var(--label-width) + (100% - var(--label-width)) / var(--fret-count));
           width: 6px; /* slightly thicker than regular fret borders */
           background: rgba(255, 250, 240, 0.95); /* white-ivory tone */
           z-index: 3;
@@ -872,7 +904,7 @@ export default function Home() {
 
         .fret-labels {
           display: grid;
-          grid-template-columns: 64px repeat(13, minmax(46px, 1fr));
+          grid-template-columns: 80px repeat(var(--fret-count), minmax(60px, 1fr));
           align-items: center;
           gap: 0;
           min-height: 56px;
@@ -903,49 +935,14 @@ export default function Home() {
           color: rgba(248, 250, 252, 0.9);
         }
 
-        .fret-title::after {
-          content: "";
-          display: block;
-          width: 28px;
-          height: 2px;
-          background: rgba(255, 255, 255, 0.12);
-          border-radius: 999px;
-        }
 
         .fret-number {
           color: rgba(248, 250, 252, 0.8);
         }
 
-        .position-mark {
-          display: flex;
-          gap: 3px;
-          align-items: center;
-          justify-content: center;
-          margin-top: 2px;
-          pointer-events: none;
-        }
 
-        .position-mark span {
-          width: 10px;
-          height: 10px;
-          border-radius: 999px;
-          background: rgba(248, 250, 252, 0.9);
-          box-shadow: 0 0 10px rgba(255, 255, 255, 0.2);
-        }
 
-        .position-mark.double {
-          flex-direction: row;
-          gap: 3px;
-        }
 
-        .position-mark span,
-        .position-mark.double span {
-          width: 4px;
-          height: 4px;
-          border-radius: 999px;
-          background: rgba(248, 250, 252, 0.9);
-          box-shadow: 0 0 10px rgba(255, 255, 255, 0.2);
-        }
 
         .fretboard {
           display: grid;
@@ -955,7 +952,7 @@ export default function Home() {
 
         .string-row {
           display: grid;
-          grid-template-columns: 80px repeat(13, minmax(60px, 1fr));
+          grid-template-columns: 80px repeat(var(--fret-count), minmax(60px, 1fr));
           gap: 0;
           align-items: center;
           position: relative;
@@ -1094,7 +1091,7 @@ export default function Home() {
 
           .fret-labels,
           .string-row {
-            grid-template-columns: 48px repeat(13, minmax(30px, 1fr));
+            grid-template-columns: 48px repeat(var(--fret-count), minmax(30px, 1fr));
           }
           .fretboard-shell {
             --label-width: 48px;
@@ -1158,7 +1155,7 @@ export default function Home() {
 
           .fret-labels,
           .string-row {
-            grid-template-columns: 48px repeat(13, minmax(28px, 1fr));
+            grid-template-columns: 48px repeat(var(--fret-count), minmax(28px, 1fr));
           }
           .fretboard-shell {
             --label-width: 48px;
@@ -1178,10 +1175,6 @@ export default function Home() {
             height: 34px;
           }
 
-          .position-mark span {
-            width: 8px;
-            height: 8px;
-          }
 
           .note-label {
             font-size: 0.72rem;
@@ -1248,7 +1241,7 @@ export default function Home() {
 
           .fret-labels,
           .string-row {
-            grid-template-columns: 40px repeat(13, minmax(22px, 1fr));
+            grid-template-columns: 40px repeat(var(--fret-count), minmax(22px, 1fr));
           }
           .fretboard-shell {
             --label-width: 40px;
@@ -1370,7 +1363,7 @@ export default function Home() {
 
           .fret-labels,
           .string-row {
-            grid-template-columns: 42px repeat(13, minmax(24px, 1fr));
+            grid-template-columns: 42px repeat(var(--fret-count), minmax(24px, 1fr));
           }
           .fretboard-shell {
             --label-width: 42px;
@@ -1400,41 +1393,243 @@ export default function Home() {
           }
         }
 
-        @media (orientation: portrait) {
+        @media (max-width: 950px) and (max-height: 450px) and (orientation: landscape) {
+          .page-shell {
+            height: 100dvh;
+            min-height: 0;
+            padding: 3px 6px;
+          }
+
           .content {
-            display: none;
+            gap: 2px;
+            grid-template-rows: auto auto minmax(0, 1fr);
           }
 
-          .portrait-warning {
-            display: flex;
+          .status-row, .control-row, .status-item {
+            min-height: 0;
+            padding: 2px 4px;
           }
 
-          .page-shell,
-          main,
-          .status-row,
-          .control-row,
-          .fretboard-card {
-            overflow-x: hidden;
+          .fretboard-card, .fretboard-shell {
+            min-height: 0;
+            margin: 0;
+            padding: 2px 4px;
+          }
+
+          .fretboard-shell {
+            transform: none;
+            height: 100%;
+            display: grid;
+            grid-template-rows: auto minmax(0, 1fr);
+          }
+
+          .fret-labels {
+            min-height: 0;
+            margin: 0;
+            padding: 0;
+          }
+
+          .string-row { min-height: 0; grid-template-rows: minmax(0, 1fr); }
+          .fretboard {
+            grid-template-rows: repeat(6, minmax(0, 1fr));
+            gap: 0;
+          }
+
+          .fret-cell {
+            height: 100%;
+            min-height: 0;
+          }
+
+          .fret-point.revealed {
+            max-height: 100%;
+            aspect-ratio: 1;
+            width: auto;
           }
         }
 
-        .portrait-warning {
-          display: none;
-          position: fixed;
-          inset: 0;
-          z-index: 999;
-          background: rgba(15, 23, 42, 0.96);
+        .status-row {
+          grid-template-columns: auto repeat(4, minmax(0, 1fr));
+        }
+
+        .fretboard-shell {
+          background: repeating-linear-gradient(2deg, transparent 0 5px, #21130d42 6px, transparent 8px 15px), linear-gradient(110deg,#59341f,#70472d 45%,#38251d);
+        }
+        .string-row::before {
+          left: var(--label-width);
+          height: var(--gauge);
+          background: linear-gradient(#fff2ca,#d8c2a0 45%,#8d8171);
+          box-shadow: 0 1px 1px #1c100c;
+          pointer-events: none;
+        }
+        .fret-cell {
+          border-left: 0;
+          border-right: 2px solid #b8ada0;
+          box-shadow: inset -1px 0 #574c41;
+        }
+        .nut-line { background: #f1e6c9; pointer-events:none; }
+        .fret-point:not(.revealed) { opacity:0; }
+        .fret-point.revealed { min-width: min(100%, 36px); }
+        .fret-number { color:#fff4de; }
+        .fretboard { isolation: isolate; }
+        .inlays {
+          position: absolute;
+          inset: 0 0 0 var(--label-width);
+          display: grid;
+          grid-template-columns: repeat(var(--fret-count), minmax(0, 1fr));
+          pointer-events: none;
+          z-index: -1;
+        }
+        .inlay-column { position: relative; }
+        .inlay-column i {
+          position: absolute;
+          top: 50%;
+          left: 50%;
+          transform: translate(-50%, -50%);
+          width: clamp(11px, 2vw, 18px);
+          aspect-ratio: 1;
+          border-radius: 50%;
+          background: linear-gradient(135deg, #fff8db, #dfd2ac);
+          box-shadow: 0 0 0 1px #36271a;
+        }
+        .inlay-column .upper { top: 33.3333%; }
+        .inlay-column .lower { top: 66.6667%; }
+
+        .status-item.question {
+          grid-column: 2;
+          grid-row: 1;
+          background: #231811;
+        }
+        .status-item.question strong {
+          font-size: clamp(22px, 3.8vw, 38px);
+          color: #fff6dc;
+          line-height: 1;
+        }
+        .range-picker {
+          display: grid;
+          align-content: center;
+          padding-inline: 4px;
+          font-size: 0.7rem;
+          line-height: 1.2;
+        }
+
+        .range-picker select {
           color: #f8fafc;
-          align-items: center;
-          justify-content: center;
-          padding: 24px;
-          text-align: center;
+          background: #382619;
+          border: 1px solid #928376;
+          border-radius: 4px;
         }
 
-        .portrait-warning p {
-          margin: 0;
-          line-height: 1.5;
-          font-size: 1.05rem;
+        @media (orientation: landscape) and (max-width: 950px) and (max-height: 450px) {
+          .status-item.question {
+            --prompt-height: clamp(51px, 17dvh, 74px);
+            container-type: inline-size;
+          }
+          .status-item.question strong {
+            height: var(--prompt-height);
+            display: grid;
+            place-items: center;
+            margin: 0;
+            white-space: nowrap;
+            font-size: min(24cqi, 12dvh);
+          }
+        }
+
+        @media (orientation: portrait), (min-width: 720px) and (min-height: 540px) {
+          .fret-point:not(.revealed) {
+            opacity: 1;
+            width: min(64%, 25px);
+            height: min(64%, 19px);
+            border: 1px solid rgba(255, 236, 204, .34);
+            border-radius: 5px;
+            background: transparent;
+            box-shadow: none;
+          }
+        }
+
+        @media (orientation: landscape) and (min-width: 720px) and (min-height: 540px) {
+          .page-shell { height: auto; min-height: 100dvh; padding: 14px 16px; }
+          .content {
+            width: min(100%, 960px); height: auto; align-content: start;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            grid-template-rows: auto auto auto auto auto; gap: 6px;
+          }
+          .status-row { display: contents; }
+          .status-item { grid-row: 4; padding: 4px; }
+          .status-item.question { grid-column: 1 / -1; grid-row: 1; padding: 4px; }
+          .status-item.question strong { font-size: 48px; }
+          .status-item.question :global(svg) { height: clamp(130px, 21dvh, 190px) !important; }
+          .fretboard-card {
+            grid-column: 1 / -1; grid-row: 2; min-height: 0;
+            margin: 0; padding: 5px;
+          }
+          .fretboard-shell {
+            --label-width: 42px;
+            width: 100%; min-height: 0; transform: none; padding: 4px 6px;
+          }
+          .fret-labels, .string-row {
+            grid-template-columns: var(--label-width) repeat(var(--fret-count), minmax(0, 1fr));
+          }
+          .fret-labels { margin: 0; padding: 2px 0; min-height: 26px; }
+          .fretboard { gap: 0; }
+          .fret-cell { min-height: clamp(34px, 5.8dvh, 54px); }
+          .control-row { grid-column: 1 / -1; grid-row: 3; padding: 5px 8px; }
+          .range-picker { grid-column: 1 / -1; grid-row: 5; display: flex; justify-content: center; gap: 8px; }
+        }
+
+        @media (orientation: portrait) {
+          .page-shell {
+            height: 100dvh; min-height: 0;
+            padding: max(4px, env(safe-area-inset-top)) 4px max(4px, env(safe-area-inset-bottom));
+          }
+          :global(body:has(nextjs-portal)) .page-shell { padding-bottom: max(48px, env(safe-area-inset-bottom)); }
+          .content {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            grid-template-rows: auto minmax(210px, 1fr) auto auto auto;
+            gap: 4px; overflow-y: auto;
+          }
+          .status-row { display: contents; }
+          .status-item { grid-row: 4; padding: 2px; }
+          .status-item.question {
+            grid-column: 1 / -1; grid-row: 1; padding: 3px;
+          }
+          @media (max-width: 640px) {
+            .content {
+              align-content: start;
+              grid-template-rows: auto minmax(228px, .85fr) auto auto auto;
+            }
+            .status-item.question { --prompt-height: clamp(110px, 23dvh, 178px); }
+            .status-item.question strong {
+              display: grid; place-items: center; height: var(--prompt-height);
+              margin: 0; white-space: nowrap; font-size: clamp(44px, 15vw, 72px);
+            }
+          }
+          @media (min-width: 641px) {
+            .status-item.question strong { font-size: clamp(36px, 12vw, 52px); }
+          }
+          .status-item.question :global(svg) { height: var(--prompt-height, clamp(110px, 23dvh, 178px)) !important; }
+          .fretboard-card { grid-column: 1 / -1; grid-row: 2; }
+          .control-row { grid-column: 1 / -1; grid-row: 3; grid-template-columns: auto minmax(0, 1fr); gap: 3px; }
+          .range-picker { grid-column: 1 / -1; grid-row: 5; display: flex; align-items: center; justify-content: center; gap: 6px; }
+          .string-selector, .control-actions { gap: 2px; }
+          .string-toggle { min-width: 20px; padding: 4px 2px; }
+          .control-actions button { padding: 5px 3px; white-space: nowrap; }
+          .volume-controls { justify-content: flex-start; }
+          .fretboard-card { min-height: 0; padding: 3px; margin: 0; }
+          .fretboard-shell {
+            --label-width: 24px;
+            display: grid; grid-template-rows: auto minmax(0, 1fr);
+            width: 100%; height: 100%; min-height: 0;
+            padding: 3px; transform: none;
+          }
+          .fret-labels, .string-row {
+            grid-template-columns: var(--label-width) repeat(var(--fret-count), minmax(0, 1fr));
+          }
+          .fret-labels { min-height: 0; padding: 2px 0; margin: 0; }
+          .fret-title, .string-label { font-size: .7rem; }
+          .fretboard { grid-template-rows: repeat(6, minmax(0, 1fr)); gap: 0; }
+          .fret-cell { height: 100%; min-height: 0; }
+          .fret-point.revealed { min-width: 0; width: 100%; max-width: 36px; }
         }
       `}</style>
     </div>
